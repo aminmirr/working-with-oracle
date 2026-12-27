@@ -17,7 +17,13 @@ It follows the [Agent Skills](https://agentskills.io) format: one `SKILL.md`, no
 
 ## Install
 
-For Claude Code, clone it into your personal skills folder:
+With the [skills CLI](https://skills.sh/docs/cli):
+
+```bash
+npx skills add aminmirr/working-with-oracle
+```
+
+Or, for Claude Code, clone it into your personal skills folder:
 
 ```bash
 git clone https://github.com/aminmirr/working-with-oracle.git ~/.claude/skills/working-with-oracle
