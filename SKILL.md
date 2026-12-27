@@ -1,6 +1,7 @@
 ---
 name: working-with-oracle
 description: Use when writing or debugging Oracle SQL or PL/SQL, limiting rows (top-N, random sample, first n rows), naming a new table/column/alias/index/identifier, nesting correlated or scalar subqueries, ordering by an aggregate or expression of a column that is also a select-list alias, writing a LEFT/outer join whose ON clause filters the left table or contains OR, a join or CTAS that runs for hours (NESTED LOOPS OUTER over a VIEW / VW_LAT in the plan), or hitting an ORA-#### error — Oracle-specific syntax, PL/SQL blocks (declare/begin/end), identifier length limits, or any behavior that differs from standard SQL or from other databases.
+license: MIT
 ---
 
 # Working with Oracle
@@ -267,10 +268,10 @@ column name sails past 30 easily, because each piece looks reasonable alone:
 
 ```sql
 -- ❌ 32 characters — ORA-00972 on any 30-byte-limited database
-    is_score_donated_flag as first_loan_is_score_donated_flag
+    is_gift_wrapped_flag as first_order_is_gift_wrapped_flag
 
--- ✅ 21 characters — matches the source column's own name, still unambiguous
-    is_score_donated_flag as is_score_donated_flag
+-- ✅ 20 characters — matches the source column's own name, still unambiguous
+    is_gift_wrapped_flag as is_gift_wrapped_flag
 ```
 
 Notes:
@@ -287,10 +288,10 @@ source column — even inside an aggregate. `GROUP BY` is the opposite: it
 cannot see aliases at all. Mixing these two up is the trap.
 
 So when an aggregate is aliased with the name of the column it aggregates
-(`sum(n_loans) as n_loans`), `order by min(n_loans)` means
-`min(sum(n_loans))` and fails with
+(`sum(n_orders) as n_orders`), `order by min(n_orders)` means
+`min(sum(n_orders))` and fails with
 `ORA-00935: group function is nested too deeply`. If the outer function is
-not an aggregate (`order by abs(n_loans)`), there is no error: it silently
+not an aggregate (`order by abs(n_orders)`), there is no error: it silently
 sorts by the sum instead of the column.
 
 Before writing `ORDER BY <agg>(col)` or `ORDER BY f(col)`, check the select
@@ -298,17 +299,17 @@ list: is any alias spelled `col`? If yes, qualify the column with its table
 alias so it cannot match the select alias.
 
 ```sql
--- ❌ WRONG — n_loans in ORDER BY is the alias sum(n_loans): ORA-00935
-select bucket, count(*) as n_accounts, sum(n_loans) as n_loans
-from per_acc
+-- ❌ WRONG — n_orders in ORDER BY is the alias sum(n_orders): ORA-00935
+select bucket, count(*) as n_customers, sum(n_orders) as n_orders
+from per_customer
 group by bucket
-order by min(n_loans);
+order by min(n_orders);
 
 -- ✅ RIGHT — the qualified name is the column, never the alias
-select p.bucket, count(*) as n_accounts, sum(p.n_loans) as n_loans
-from per_acc p
+select p.bucket, count(*) as n_customers, sum(p.n_orders) as n_orders
+from per_customer p
 group by p.bucket
-order by min(p.n_loans);
+order by min(p.n_orders);
 ```
 
 | Rationalization | Reality |
@@ -317,7 +318,7 @@ order by min(p.n_loans);
 | "Oracle doesn't allow output aliases in GROUP BY / ORDER BY" | True for `GROUP BY` only. `ORDER BY` prefers aliases. |
 
 Notes:
-- A unique alias name (`sum(n_loans) as total_loans`) also avoids it, but
+- A unique alias name (`sum(n_orders) as total_orders`) also avoids it, but
   output column names are often fixed by downstream code — qualifying
   keeps the name.
 
@@ -346,28 +347,28 @@ predicates on the right table alone. Move a left-table condition into the join
 key with `CASE`; apply any `OR` / cross-table check after the join.
 
 ```sql
--- ❌ WRONG — left-table filter and OR in ON: NESTED LOOPS OUTER, full scan of m per row of l
---    (8.5M left rows: still running after 17 hours on 11.2.0.4)
-select l.loan_id, l.cusno_by_id, m.cusno as cusno_by_acc
-from stage_loans l
-left join member_accounts m
-       on l.primary_failed = 1
-      and m.legacy_account_number = l.customer_acc
-      and not (l.dc_nc is not null and m.nc is not null and l.dc_nc <> m.nc)
-where l.cusno_by_id is not null or m.cusno is not null;
+-- ❌ WRONG — left-table filter and OR in ON: NESTED LOOPS OUTER, full scan of c per row of o
+--    (millions of left rows: runs for hours on 11g)
+select o.order_id, o.customer_by_id, c.customer_no as customer_by_account
+from orders o
+left join customer_accounts c
+       on o.id_match_failed = 1
+      and c.account_no = o.account_no
+      and not (o.tax_id is not null and c.tax_id is not null and o.tax_id <> c.tax_id)
+where o.customer_by_id is not null or c.customer_no is not null;
 
--- ✅ RIGHT — one equality in ON (hash join); the cross-table check after the join (7 seconds)
-select loan_id, cusno_by_id, cusno_by_acc
+-- ✅ RIGHT — one equality in ON (hash join); the cross-table check after the join (seconds)
+select order_id, customer_by_id, customer_by_account
 from (
-    select l.loan_id, l.cusno_by_id,
-           case when m.cusno is not null
-                 and not (l.dc_nc is not null and m.nc is not null and l.dc_nc <> m.nc)
-                then m.cusno end as cusno_by_acc
-    from stage_loans l
-    left join member_accounts m
-           on m.legacy_account_number = case when l.primary_failed = 1 then l.customer_acc end
+    select o.order_id, o.customer_by_id,
+           case when c.customer_no is not null
+                 and not (o.tax_id is not null and c.tax_id is not null and o.tax_id <> c.tax_id)
+                then c.customer_no end as customer_by_account
+    from orders o
+    left join customer_accounts c
+           on c.account_no = case when o.id_match_failed = 1 then o.account_no end
 )
-where cusno_by_id is not null or cusno_by_acc is not null;
+where customer_by_id is not null or customer_by_account is not null;
 ```
 
 **Equivalence check before you move an `OR` out of `ON`:** the rewrite above
@@ -392,7 +393,7 @@ semi-join and left-join that result on the key alone.
 |---|---|
 | "`use_hash` + broadcast forces a hash join" | A correlated lateral view can only be nested-looped; the hint has nothing to apply to. |
 | "Conditions in `ON` keep unmatched rows null, so it's the cleanest form" | Correct result, wrong plan. Put the same logic in a `CASE` after the join. |
-| "The right table is tiny, so a nested loop is cheap" | Tiny × 8.5M full scans is still hours. |
+| "The right table is tiny, so a nested loop is cheap" | Tiny × millions of full scans is still hours. |
 
 Do not use the hidden parameter `_optimizer_ansi_join_lateral_enhance` or a
 `DECORRELATE` hint with a generated query-block name: the first needs Oracle
