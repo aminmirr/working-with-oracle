@@ -1,6 +1,6 @@
 ---
 name: working-with-oracle
-description: Use when writing or debugging Oracle SQL or PL/SQL, limiting rows (top-N, random sample, first n rows), naming a new table/column/alias/index/identifier, nesting correlated or scalar subqueries, or hitting an ORA-#### error — Oracle-specific syntax, PL/SQL blocks (declare/begin/end), identifier length limits, or any behavior that differs from standard SQL or from other databases.
+description: Use when writing or debugging Oracle SQL or PL/SQL, limiting rows (top-N, random sample, first n rows), naming a new table/column/alias/index/identifier, nesting correlated or scalar subqueries, ordering by an aggregate or expression of a column that is also a select-list alias, writing a LEFT/outer join whose ON clause filters the left table or contains OR, a join or CTAS that runs for hours (NESTED LOOPS OUTER over a VIEW / VW_LAT in the plan), or hitting an ORA-#### error — Oracle-specific syntax, PL/SQL blocks (declare/begin/end), identifier length limits, or any behavior that differs from standard SQL or from other databases.
 ---
 
 # Working with Oracle
@@ -17,6 +17,7 @@ self-contained rule with a before/after you can copy.
 - Writing or debugging a PL/SQL block (`declare` / `begin` / `end`)
 - Naming a new table, column, alias, index, or any other identifier
 - Nesting a subquery inside another subquery that references the outer query
+- Writing a `LEFT JOIN` whose `ON` has more than equality join keys, or a join that is unexpectedly slow
 - Any Oracle SQL or PL/SQL that errors (`ORA-####`) or behaves differently from standard SQL or other databases
 - Browse the topic sections below — each is a standalone rule, and the list grows over time
 
@@ -278,3 +279,125 @@ Notes:
   combined string.
 - Count the actual character length before finalizing a composite name.
   Don't eyeball it.
+
+## ORDER BY resolves a bare name to the select-list alias first: ORA-00935
+
+In `ORDER BY`, an unqualified name matches a **select-list alias** before a
+source column — even inside an aggregate. `GROUP BY` is the opposite: it
+cannot see aliases at all. Mixing these two up is the trap.
+
+So when an aggregate is aliased with the name of the column it aggregates
+(`sum(n_loans) as n_loans`), `order by min(n_loans)` means
+`min(sum(n_loans))` and fails with
+`ORA-00935: group function is nested too deeply`. If the outer function is
+not an aggregate (`order by abs(n_loans)`), there is no error: it silently
+sorts by the sum instead of the column.
+
+Before writing `ORDER BY <agg>(col)` or `ORDER BY f(col)`, check the select
+list: is any alias spelled `col`? If yes, qualify the column with its table
+alias so it cannot match the select alias.
+
+```sql
+-- ❌ WRONG — n_loans in ORDER BY is the alias sum(n_loans): ORA-00935
+select bucket, count(*) as n_accounts, sum(n_loans) as n_loans
+from per_acc
+group by bucket
+order by min(n_loans);
+
+-- ✅ RIGHT — the qualified name is the column, never the alias
+select p.bucket, count(*) as n_accounts, sum(p.n_loans) as n_loans
+from per_acc p
+group by p.bucket
+order by min(p.n_loans);
+```
+
+| Rationalization | Reality |
+|---|---|
+| "ORDER BY uses an aggregate expression, not the alias" | The name *inside* the aggregate still resolves to the alias. |
+| "Oracle doesn't allow output aliases in GROUP BY / ORDER BY" | True for `GROUP BY` only. `ORDER BY` prefers aliases. |
+
+Notes:
+- A unique alias name (`sum(n_loans) as total_loans`) also avoids it, but
+  output column names are often fixed by downstream code — qualifying
+  keeps the name.
+
+## LEFT JOIN: a left-table filter or an OR in `ON` forces a nested loop
+
+Oracle turns every ANSI `LEFT JOIN` into an internal *lateral view* (a
+correlated inline view) and then tries to merge it back into a normal outer
+join. Two `ON` shapes stop the merge (Oracle Optimizer blog, "Outerjoins in
+Oracle"):
+
+- a predicate on **only the left (preserved) table**: `on l.flag = 1 and r.k = l.k`
+- an **`OR`** in the join condition, including a negated `AND`:
+  `not (a and b and c)` is `not a or not b or not c`
+
+An unmerged lateral view runs as a **nested loop: the right side is read once
+per left row**. No error, correct result, hours instead of seconds. A
+`use_hash` / `pq_distribute` hint does **not** fix it: the view is correlated
+to the left row, so there is nothing to hash-join (inferred from the plan
+shape; the fix below is what removes it).
+
+**Plan signature:** `NESTED LOOPS OUTER` over a `VIEW` (often named
+`VW_LAT_...`), with the left-table predicate in a `FILTER` under that view.
+
+**Rule (every version):** in `ON`, put only equality join keys and
+predicates on the right table alone. Move a left-table condition into the join
+key with `CASE`; apply any `OR` / cross-table check after the join.
+
+```sql
+-- ❌ WRONG — left-table filter and OR in ON: NESTED LOOPS OUTER, full scan of m per row of l
+--    (8.5M left rows: still running after 17 hours on 11.2.0.4)
+select l.loan_id, l.cusno_by_id, m.cusno as cusno_by_acc
+from stage_loans l
+left join member_accounts m
+       on l.primary_failed = 1
+      and m.legacy_account_number = l.customer_acc
+      and not (l.dc_nc is not null and m.nc is not null and l.dc_nc <> m.nc)
+where l.cusno_by_id is not null or m.cusno is not null;
+
+-- ✅ RIGHT — one equality in ON (hash join); the cross-table check after the join (7 seconds)
+select loan_id, cusno_by_id, cusno_by_acc
+from (
+    select l.loan_id, l.cusno_by_id,
+           case when m.cusno is not null
+                 and not (l.dc_nc is not null and m.nc is not null and l.dc_nc <> m.nc)
+                then m.cusno end as cusno_by_acc
+    from stage_loans l
+    left join member_accounts m
+           on m.legacy_account_number = case when l.primary_failed = 1 then l.customer_acc end
+)
+where cusno_by_id is not null or cusno_by_acc is not null;
+```
+
+**Equivalence check before you move an `OR` out of `ON`:** the rewrite above
+returns the same rows only because the right table has **at most one row per
+join key**. If several right rows can match one left row, the original keeps
+the left row once (null-padded) when none passes the condition, but the
+rewrite keeps one null-padded copy per failing match. Then filter the right
+table first (an inline view with the right-only conditions), reduce it to one
+row per key before the join, or — when the condition needs both tables and you
+only need "is there a match" — compute the matching left keys with an `EXISTS`
+semi-join and left-join that result on the key alone.
+
+| Version | What to do |
+|---|---|
+| 9i – 11.2 | Always rewrite. These shapes always become a lateral nested loop; there is no decorrelation. |
+| 12.1 – 18c | Rewrite. 12.1 added lateral-view decorrelation (`VW_DCL_...` in the plan: rescued), but it is bypassed when left- and right-table predicates are mixed in `ON`. |
+| 19c | Rewrite, above all for CTAS and `INSERT ... SELECT`: the 19c lateral-merge improvement covers stand-alone queries only, unless the DBA has the patch for fix control `31009032`. An `OR` across both tables is still not merged. |
+| 21c+ | Reported fixed (one source). Still check the plan of a large join. |
+| Unknown | Rewrite (works on every version). |
+
+| Rationalization | Reality |
+|---|---|
+| "`use_hash` + broadcast forces a hash join" | A correlated lateral view can only be nested-looped; the hint has nothing to apply to. |
+| "Conditions in `ON` keep unmatched rows null, so it's the cleanest form" | Correct result, wrong plan. Put the same logic in a `CASE` after the join. |
+| "The right table is tiny, so a nested loop is cheap" | Tiny × 8.5M full scans is still hours. |
+
+Do not use the hidden parameter `_optimizer_ansi_join_lateral_enhance` or a
+`DECORRELATE` hint with a generated query-block name: the first needs Oracle
+Support approval, the second breaks when the query changes.
+
+Sources: Oracle Optimizer blog "Outerjoins in Oracle" (queries N and P);
+M. Houri, "_optimizer_ansi_join_lateral_enhance" (12.1 decorrelation);
+N. Noveljic, "Lateral View Improvement in Oracle 19c" (19c limits, 21c fix).
